@@ -4,7 +4,7 @@ Code accompanying:
 
 > Ettleson MD, et al. *Using machine learning to 
   classify and identify clinical features associated with suboptimal 
-  levothyroxine treatment across care settings.* Journal of Clinical Endocrinology & Metabolism (submitted). DOI once available
+  levothyroxine treatment across care settings.* Journal of Clinical Endocrinology & Metabolism (under revision). DOI once available
 
 The pipeline uses supervised machine learning (elastic net, random forest, XGBoost) to classify TSH dysregulation in levothyroxine (LT4)-treated patients from routinely collected EHR data, and uses SHAP to interpret the models. The framing is knowledge generation and clinical discrimination in a cross-sectional design (predictors are concurrent with the index TSH draw), not prospective forecasting or deployment.
 
