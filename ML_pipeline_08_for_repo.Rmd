@@ -12,7 +12,7 @@ output:
 
 <!--
 ================================================================================
-  REPOSITORY: https://github.com/mdettleson/LT4-TSH-ML-prediction
+  REPOSITORY: https://github.com/mdettleson/LT4-TSH-ML-estimation
 
   MANUSCRIPT: Ettleson MD, et al. "Using supervised machine learning to 
   classify and identify clinical features associated with suboptimal 
@@ -35,8 +35,14 @@ output:
   interpretations were made by the authors (Resnik & Hosseini, 2026,
   Accountability in Research, doi:10.1080/08989621.2025.2481949).
 
-  TABLE 1: Baseline characteristics were generated separately and are provided
-  as Table_1_revised.docx; they are not produced by this pipeline.
+  TABLE 1: Baseline characteristics (with standardized differences) are not
+  produced by this pipeline; see extensions/table1_smd.R.
+
+  ADDED IN THIS VERSION (revision): chunk 'event-counts' (events overall and in
+  the training/test sets) and chunk 'calibration-dca' (calibration curves and
+  decision curve analysis in the test set). Optional analyses that need extra
+  inputs (a previous-TSH benchmark, an alternative-feature rerun) are in
+  extensions/.
 
   REPRODUCIBILITY NOTES:
   - Run chunks top to bottom. Later chunks depend on objects created earlier
@@ -1158,6 +1164,41 @@ cat("\n── Winner summary ─────────────────
 print(winners)
 ```
 
+```{r event-counts}
+# ══════════════════════════════════════════════════════════════════════════════
+# 9b. EVENT COUNTS OVERALL AND IN THE TRAINING / TEST SETS
+# Every performance metric in this pipeline is computed in the held-out TEST set,
+# so the number of events in that set determines how precise the estimates are
+# (especially for rare outcomes). Uses split_data() so the counts are exactly
+# those of the fitted models.
+# ══════════════════════════════════════════════════════════════════════════════
+
+event_counts <- purrr::map_dfr(names(DATASETS), function(ds_name) {
+  df <- DATASETS[[ds_name]]
+  purrr::map_dfr(OUTCOMES, function(o) {
+    sp   <- split_data(df, o)
+    n_ev <- function(x) sum(x == "Event")
+    tibble(dataset = ds_name, outcome = o,
+           N       = nrow(df),       events       = sum(df[[o]] == 1),
+           N_train = nrow(sp$train), events_train = n_ev(sp$train$outcome),
+           N_test  = nrow(sp$test),  events_test  = n_ev(sp$test$outcome))
+  })
+})
+
+# the two sets must add up to the whole
+stopifnot(all(event_counts$N_train + event_counts$N_test == event_counts$N),
+          all(event_counts$events_train + event_counts$events_test == event_counts$events))
+
+fmt_ev <- function(e, n) sprintf("%d (%.1f%%)", e, 100 * e / n)
+event_counts_fmt <- event_counts %>%
+  transmute(dataset, outcome, N,
+            overall  = fmt_ev(events, N),
+            training = fmt_ev(events_train, N_train), N_train,
+            test     = fmt_ev(events_test, N_test),   N_test)
+print(event_counts_fmt, n = Inf, width = Inf)
+readr::write_csv(event_counts, "event_counts.csv")
+```
+
 ```{r delong-tests}
 # ══════════════════════════════════════════════════════════════════════════════
 # DELONG PAIRWISE AUC COMPARISONS — Primary analysis, full dataset
@@ -1474,6 +1515,218 @@ for (ds_name in names(DATASETS)) {
     cat(sprintf("  \u2713 ROC plot: %s\n", key))
   }
 }
+```
+
+```{r calibration-dca}
+# ══════════════════════════════════════════════════════════════════════════════
+# 12b. CALIBRATION CURVES AND DECISION CURVE ANALYSIS (TEST SET)
+#
+# Uses the test-set predictions already stored in roc_list (no refitting).
+#
+# Calibration: observed vs predicted risk in 10 equal-count bins (Wilson 95% CI),
+#   a loess-smoothed curve, the calibration intercept (slope fixed at 1) and the
+#   calibration slope. Slope > 1: predictions are more compressed toward the
+#   average than observed risk; slope < 1: predictions are too extreme.
+#
+# Decision curve analysis (DCA): net benefit of using the model to trigger a
+#   follow-up TSH test, versus testing everyone or no one.
+#       net benefit(pt) = TP/N - FP/N * pt / (1 - pt)
+#   pt, the threshold probability, encodes how many unnecessary tests you would
+#   accept per abnormal result found: pt = 0.2 -> 4 unnecessary tests (5 tests per
+#   abnormal result found); pt = 0.5 -> 1 unnecessary test per abnormal result.
+#   Change the clinical action by editing the axis label in DCA_ACTION below.
+#
+# Only the test set is available as a validation cohort here; with few events
+# (rare outcomes) the curves are noisy. Bootstrap CIs are reported for net benefit
+# at a few thresholds.
+# ══════════════════════════════════════════════════════════════════════════════
+
+CAL_DCA_DATASETS <- names(DATASETS)          # e.g. "full" for the primary dataset only
+CAL_OUTCOME_LABEL <- c(TSH_OOR_1 = "Out-of-range", TSH_high = "Above range", TSH_low = "Below range")
+DCA_ACTION   <- "triggering a TSH test"      # wording used on the x axis
+N_BOOT_DCA   <- if (DEV_MODE) 50 else 500
+# upper end of the threshold axis and thresholds reported with bootstrap CIs, per
+# outcome; outcomes not listed fall back to data-driven defaults
+DCA_MAX      <- c(TSH_OOR_1 = 0.60, TSH_high = 0.50, TSH_low = 0.30)
+DCA_REPORT   <- list(TSH_OOR_1 = c(0.20, 0.30, 0.40),
+                     TSH_high  = c(0.15, 0.25, 0.35),
+                     TSH_low   = c(0.05, 0.10, 0.15))
+
+cal_models <- c(enet = "Elastic Net", rf = "Random Forest", xgb = "XGBoost")
+
+logit_clip <- function(p) qlogis(pmin(pmax(p, 1e-6), 1 - 1e-6))
+wilson_ci <- function(k, n, z = 1.96) {
+  ph <- k / n; den <- 1 + z^2 / n
+  ctr <- (ph + z^2 / (2 * n)) / den
+  hw  <- z * sqrt(ph * (1 - ph) / n + z^2 / (4 * n^2)) / den
+  c(lo = ctr - hw, hi = ctr + hw)
+}
+nb_model <- function(p, y, pt) {
+  tp <- sum(p >= pt & y == 1); fp <- sum(p >= pt & y == 0)
+  tp / length(y) - fp / length(y) * pt / (1 - pt)
+}
+nb_all <- function(y, pt) mean(y) - (1 - mean(y)) * pt / (1 - pt)
+
+# test-set predictions and outcomes for every model that exists in roc_list
+cal_pred_df <- purrr::map_dfr(CAL_DCA_DATASETS, function(ds_name) {
+  purrr::map_dfr(OUTCOMES, function(o) {
+    purrr::map_dfr(names(cal_models), function(m) {
+      r <- roc_list[[paste(ds_name, o, m, sep = "_")]]
+      if (is.null(r)) return(NULL)
+      tibble(dataset = ds_name, outcome = o, model = cal_models[[m]],
+             p = as.numeric(r$predictor), y = as.integer(r$response == "Event"))
+    })
+  })
+})
+
+# ── calibration metrics ───────────────────────────────────────────────────────
+cal_metrics <- cal_pred_df %>%
+  group_by(dataset, outcome, model) %>%
+  group_modify(function(g, k) {
+    f_slope <- glm(y ~ logit_clip(p), data = g, family = binomial)
+    f_int   <- glm(y ~ offset(logit_clip(p)), data = g, family = binomial)
+    ci_s <- suppressMessages(confint.default(f_slope))[2, ]
+    ci_i <- suppressMessages(confint.default(f_int))[1, ]
+    tibble(n = nrow(g), events = sum(g$y), observed = mean(g$y), mean_predicted = mean(g$p),
+           intercept = unname(coef(f_int)[1]), int_lo = ci_i[[1]], int_hi = ci_i[[2]],
+           slope = unname(coef(f_slope)[2]), slope_lo = ci_s[[1]], slope_hi = ci_s[[2]],
+           brier = mean((g$p - g$y)^2))
+  }) %>% ungroup()
+cat("\n── Calibration metrics (test set) ──\n")
+print(cal_metrics %>% mutate(across(where(is.numeric), ~ round(.x, 3))), n = Inf, width = Inf)
+
+# ── calibration plots ─────────────────────────────────────────────────────────
+cal_bins <- cal_pred_df %>%
+  group_by(dataset, outcome, model) %>%
+  mutate(bin = ntile(p, 10)) %>%
+  group_by(dataset, outcome, model, bin) %>%
+  summarise(pred = mean(p), k = sum(y), n = n(), .groups = "drop") %>%
+  mutate(obs = k / n,
+         lo = purrr::map2_dbl(k, n, ~ wilson_ci(.x, .y)[["lo"]]),
+         hi = purrr::map2_dbl(k, n, ~ wilson_ci(.x, .y)[["hi"]]))
+
+cal_smooth <- cal_pred_df %>%
+  group_by(dataset, outcome, model) %>%
+  group_modify(function(g, k) {
+    grid <- tibble(p = seq(quantile(g$p, 0.02), quantile(g$p, 0.98), length.out = 100))
+    fit  <- tryCatch(suppressWarnings(loess(y ~ p, data = g, span = 0.9, degree = 1)),
+                     error = function(e) NULL)
+    if (is.null(fit)) return(tibble(p = numeric(), fit = numeric(), lo = numeric(), hi = numeric()))
+    pr <- predict(fit, newdata = grid, se = TRUE)
+    grid %>% mutate(fit = pr$fit, lo = pr$fit - 1.96 * pr$se.fit, hi = pr$fit + 1.96 * pr$se.fit)
+  }) %>% ungroup() %>%
+  mutate(across(c(fit, lo, hi), ~ pmin(pmax(.x, 0), 1)))
+
+cal_axis_lim <- cal_bins %>% group_by(dataset, outcome) %>%
+  summarise(lim = min(1, ceiling(max(pred, hi) * 20) / 20), .groups = "drop")
+
+make_cal_panel <- function(ds_name, o, m, title = NULL, show_y = TRUE) {
+  lim <- cal_axis_lim$lim[cal_axis_lim$dataset == ds_name & cal_axis_lim$outcome == o]
+  met <- cal_metrics %>% filter(dataset == ds_name, outcome == o, model == m)
+  sm  <- cal_smooth  %>% filter(dataset == ds_name, outcome == o, model == m)
+  ggplot() +
+    geom_abline(slope = 1, intercept = 0, colour = "grey50", linetype = "dashed") +
+    geom_ribbon(data = sm, aes(p, ymin = lo, ymax = hi), fill = roc_colors[[m]], alpha = 0.15) +
+    geom_line(data = sm, aes(p, fit), colour = roc_colors[[m]], linewidth = 0.8) +
+    geom_errorbar(data = filter(cal_bins, dataset == ds_name, outcome == o, model == m),
+                  aes(pred, ymin = lo, ymax = hi), width = 0, colour = "grey30", linewidth = 0.3) +
+    geom_point(data = filter(cal_bins, dataset == ds_name, outcome == o, model == m),
+               aes(pred, obs), size = 1.6) +
+    geom_rug(data = filter(cal_pred_df, dataset == ds_name, outcome == o, model == m),
+             aes(p), sides = "b", alpha = 0.25, length = unit(0.02, "npc")) +
+    coord_equal(xlim = c(0, lim), ylim = c(0, lim), expand = FALSE) +
+    labs(title = title, x = "Predicted probability",
+         y = if (show_y) "Observed proportion" else NULL,
+         subtitle = sprintf("Intercept %.2f; slope %.2f", met$intercept, met$slope)) +
+    theme_classic(base_size = 9) +
+    theme(plot.subtitle = element_text(size = 7.5), plot.title = element_text(face = "bold", size = 10))
+}
+
+for (ds_name in CAL_DCA_DATASETS) {
+  mods <- intersect(unname(cal_models), unique(cal_pred_df$model[cal_pred_df$dataset == ds_name]))
+
+  # all models: rows = outcomes, columns = models
+  panels <- unlist(lapply(OUTCOMES, function(o) lapply(mods, function(m)
+    make_cal_panel(ds_name, o, m,
+                   title  = if (o == OUTCOMES[1]) m else NULL,
+                   show_y = (m == mods[1])) +
+      { if (m == mods[1]) labs(y = paste0(CAL_OUTCOME_LABEL[[o]], "\nObserved proportion")) }
+  )), recursive = FALSE)
+  fig_all <- patchwork::wrap_plots(panels, ncol = length(mods))
+  ggsave(sprintf("Calibration_all_models_%s.png", ds_name), fig_all,
+         width = 2.5 * length(mods), height = 2.5 * length(OUTCOMES), dpi = 300)
+
+  # winning model per outcome (highest test-set AUC, from `winners`)
+  win_panels <- lapply(OUTCOMES, function(o) {
+    wm <- winners %>% filter(dataset == ds_name, outcome == o) %>% pull(winning_model) %>% .[1]
+    make_cal_panel(ds_name, o, wm, title = paste0(CAL_OUTCOME_LABEL[[o]], ": ", wm))
+  })
+  ggsave(sprintf("Calibration_winning_models_%s.png", ds_name),
+         patchwork::wrap_plots(win_panels, ncol = length(OUTCOMES)),
+         width = 3 * length(OUTCOMES), height = 3.4, dpi = 300)
+  cat(sprintf("  \u2713 Calibration figures: %s\n", ds_name))
+}
+readr::write_csv(cal_metrics, "calibration_metrics.csv")
+
+# ── decision curves ───────────────────────────────────────────────────────────
+dca_upper <- function(o, p) if (o %in% names(DCA_MAX)) DCA_MAX[[o]] else min(0.6, ceiling(max(p) * 20) / 20)
+dca_curves <- cal_pred_df %>%
+  group_by(dataset, outcome, model) %>%
+  group_modify(function(g, k) {
+    pts <- seq(0.01, dca_upper(as.character(k$outcome), g$p), by = 0.005)
+    tibble(pt = pts, nb = purrr::map_dbl(pts, ~ nb_model(g$p, g$y, .x)),
+           nb_all = purrr::map_dbl(pts, ~ nb_all(g$y, .x)))
+  }) %>% ungroup()
+
+for (ds_name in CAL_DCA_DATASETS) {
+  dd   <- filter(dca_curves, dataset == ds_name)
+  ref  <- bind_rows(
+    distinct(dd, outcome, pt) %>% mutate(nb = 0, ref = "Test no one"),
+    distinct(dd, outcome, pt, nb_all) %>% filter(nb_all >= -0.05) %>%
+      transmute(outcome, pt, nb = nb_all, ref = "Test everyone"))
+  ylims <- dd %>% group_by(outcome) %>% summarise(top = max(nb, nb_all) * 1.05, .groups = "drop")
+  fig_dca <- ggplot() +
+    geom_line(data = ref, aes(pt, nb, linetype = ref, group = interaction(outcome, ref)),
+              colour = "grey35", linewidth = 0.6) +
+    geom_line(data = dd, aes(pt, nb, colour = model), linewidth = 0.8) +
+    geom_blank(data = ylims %>% mutate(pt = 0.01, nb = -0.05), aes(pt, nb)) +
+    geom_blank(data = ylims %>% mutate(pt = 0.01, nb = top),   aes(pt, nb)) +
+    facet_wrap(~ outcome, scales = "free", labeller = as_labeller(CAL_OUTCOME_LABEL)) +
+    scale_colour_manual(values = roc_colors, name = "Model") +
+    scale_linetype_manual(values = c("Test everyone" = "dashed", "Test no one" = "solid"), name = NULL) +
+    labs(x = paste0("Threshold probability for ", DCA_ACTION), y = "Net benefit") +
+    theme_classic(base_size = 10) +
+    theme(strip.background = element_blank(), strip.text = element_text(face = "bold"),
+          legend.position = "bottom")
+  ggsave(sprintf("DCA_%s.png", ds_name), fig_dca,
+         width = 3 * length(OUTCOMES), height = 3.8, dpi = 300)
+  cat(sprintf("  \u2713 Decision curve figure: %s\n", ds_name))
+}
+
+# net benefit at selected thresholds with bootstrap 95% CIs (also vs testing everyone)
+set.seed(SEED)
+dca_boot <- cal_pred_df %>%
+  group_by(dataset, outcome, model) %>%
+  group_modify(function(g, k) {
+    o   <- as.character(k$outcome)
+    pts <- if (o %in% names(DCA_REPORT)) DCA_REPORT[[o]] else round(mean(g$y) * c(0.5, 1, 1.5), 2)
+    B <- replicate(N_BOOT_DCA, {
+      gi <- g[sample(nrow(g), replace = TRUE), ]
+      c(purrr::map_dbl(pts, ~ nb_model(gi$p, gi$y, .x)),
+        purrr::map_dbl(pts, ~ nb_model(gi$p, gi$y, .x) - nb_all(gi$y, .x)))
+    })
+    B  <- matrix(B, ncol = N_BOOT_DCA); np <- length(pts)
+    q  <- function(rows, pr) apply(B[rows, , drop = FALSE], 1, quantile, pr)
+    tibble(pt = pts,
+           nb = purrr::map_dbl(pts, ~ nb_model(g$p, g$y, .x)),
+           nb_lo = q(seq_len(np), 0.025), nb_hi = q(seq_len(np), 0.975),
+           nb_test_all = purrr::map_dbl(pts, ~ nb_all(g$y, .x)),
+           diff_vs_test_all = nb - nb_test_all,
+           diff_lo = q(np + seq_len(np), 0.025), diff_hi = q(np + seq_len(np), 0.975))
+  }) %>% ungroup()
+cat("\n── Net benefit at selected thresholds (bootstrap 95% CI) ──\n")
+print(dca_boot %>% mutate(across(where(is.numeric), ~ round(.x, 3))), n = Inf, width = Inf)
+readr::write_csv(dca_boot, "dca_net_benefit.csv")
 ```
 
 ```{r write-word-primary}

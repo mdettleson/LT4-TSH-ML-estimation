@@ -32,3 +32,7 @@ if (length(missing) > 0) {
 } else {
   message("All required packages are already installed.")
 }
+
+# join_by(closest()) in extensions/prior_tsh_benchmark.R needs dplyr >= 1.1.0
+if (packageVersion("dplyr") < "1.1.0")
+  message("NOTE: dplyr ", packageVersion("dplyr"), " is installed; extensions/prior_tsh_benchmark.R needs >= 1.1.0. Run install.packages(\"dplyr\").")

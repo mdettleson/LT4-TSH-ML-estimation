@@ -1,6 +1,6 @@
 # Data specification
 
-The pipeline (`ML_pipeline_07_for_repo.Rmd`) needs two CSV files, **`ds.full.csv`** and **`ds.reduced.csv`**. The original patient-level data cannot be shared (see README, *Data availability*). This document describes the exact format required so the pipeline can be run on your own data.
+The pipeline (`ML_pipeline_08_for_repo.Rmd`) needs two CSV files, **`ds.full.csv`** and **`ds.reduced.csv`**. The original patient-level data cannot be shared (see README, *Data availability*). This document describes the exact format required so the pipeline can be run on your own data.
 
 To see a working example, run `make_synthetic_data.R`. It writes correctly formatted files filled with random numbers to `synthetic_data/`.
 
@@ -63,9 +63,9 @@ Outcomes with an event rate below 5% in a training split are automatically class
 | Column | Type | Notes |
 |---|---|---|
 | `PAT_SEX` | text | Nominal. Manuscript levels: `Female`, `Male` |
-| `PAT_RACE` | text | Nominal. Manuscript levels: `White`, `Black`, `Other/Unknown` |
+| `PAT_RACE` | text | Nominal. Manuscript levels: `White`, `Black`, `Asian`, `Other/Unknown` |
 | `ETHNIC` | text | Nominal. Manuscript levels: `Not Hispanic`, `Hispanic`, `Other/Unknown` |
-| `year` | text | Nominal (period of index date). Manuscript levels: `2014-2019`, `2020-2023` |
+| `year` | text | Nominal (period of index date). Manuscript levels: `2008-2013`, `2014-2019`, `2020-2023` |
 | `gap_cat` | text | **Ordered, and the four level strings are fixed (hard requirement):** `42-90 days`, `91-180 days`, `181-270 days`, `271-365 days`. Any other value is an error. This implies the cohort was restricted to gaps of 42–365 days. |
 
 Other level names for the four nominal variables will run, but the figures will then show unrelabelled variable names (labels are set in the `feature_labels` vector, which you can edit).
@@ -74,9 +74,9 @@ Other level names for the four nominal variables will run, but the figures will 
 
 `TSH_age` (years) and `levo_dose` (LT4 dose; same unit throughout), plus, in `ds.full.csv` only, the laboratory and vital-sign columns used in the manuscript:
 
-`Alb, GFR, Cl, Hct, Hgb, Creat, Calc, Na, AlkPhos, AST, ALT, Tbil, Plt, WBC, K, Gluc, BUN` (labs) and `WT, TEMP, SBP, DBP, HR` (vitals).
+`BUN, CO2, Calc, Cl, Creat, GFR, Gluc, Hct, Hgb, K, Na, Plt, WBC, ALT, AST, Alb, AlkPhos, Tbil` (18 labs) and `WT, TEMP, SBP, DBP, HR` (weight and vital signs). The complete feature lists of both datasets (71 and 48 features) are given in the supplement (feature table).
 
-Any further numeric column you include is simply treated as an additional numeric predictor.
+Any further numeric column you include is simply treated as an additional numeric predictor. In the manuscript data the antibiotic indicator `ABX` sits outside the two binary blocks below and is therefore handled this way (it is coded 0/1 and so is unaffected).
 
 ### 4c. Binary predictors — **coding and column order matter**
 
@@ -95,7 +95,7 @@ Requirements:
 
 *Note on the `- 1` in the code.* `prep_model_df()` subtracts 1 from these columns (it was written for 1/2-coded indicators), so 0/1-coded input becomes -1/0 internally. This is a constant shift of a binary variable, and the models are invariant to it: the elastic net centres and scales its inputs, and tree-based models split identically. We verified this on synthetic data: elastic net and random forest test-set probabilities were identical (maximum difference 0) for the same data coded 0/1 versus 1/2. The shift is retained unchanged so that the reported analysis reproduces exactly. It affects only the internal coding, not any result. (This check was run for the elastic net and random forest; the XGBoost argument is by construction, since tree splits depend only on the ordering of values, but it was not run here.)
 
-Columns used in the manuscript — diagnoses: `HTN, OBESITY, GI, CVD, CANCER, SLEEP, ANEMIA, JOINT, LIVER, RENAL_URINARY, BONE`; medications: `ANDROGENS, STEROID, ANTIHTN, PPI_ANTACID, ANTIDEP_ANXIETY, ANTIHISTAMINE, SUPPLEMENT, IRON, ANTIPLT, HEPARIN, ANTINEOPLASTIC, BENZO, NONOPIOID_PAINMED, ANTIARRHYTHMIC, ANTIPSYCH, ANTISEIZURE, ABX, VITAMIN`. (In your data the blocks may contain additional or fewer columns; only the endpoints are fixed.)
+Columns used in the manuscript, in file order — diagnoses (14): `HTN, HL, JOINT, GI, CANCER, DM, ANEMIA, OBESITY, SLEEP, CVD, MDD_ANXIETY, RENAL_URINARY, LIVER, BONE`; medications (26 in the block, plus `ABX` outside it): `ANDROGENS, ANTIARRHYTHMIC, ANTICOAG, ANTIDEP_ANXIETY, ANTIDM_NONISULIN, ANTIHISTAMINE, ANTIHTN, ANTINEOPLASTIC, ANTIPLT, ANTIPSYCH, ANTISEIZURE, ANTIULCER, BENZO, BILE_ACID_SEQ, ESTROGENS, HEPARIN, IMMUNOSUPP, ANTIDM_INSULIN, IRON, NONOPIOID_PAINMED, OPIOID_PAINMED, PPI_ANTACID, STATIN, STEROID, SUPPLEMENT, VITAMIN`. (In your data the blocks may contain additional or fewer columns; only the endpoints are fixed.)
 
 ---
 
@@ -131,3 +131,19 @@ The pipeline has a pre-flight event-count check in the stratified analyses, but 
 - [ ] No missing predictor values
 - [ ] No extra non-predictor columns (or added to `BASE_EXCLUDE`)
 - [ ] Run once with `DEV_MODE <- TRUE` before the full run
+- [ ] For the optional analyses: `ALL_TSH` (previous-TSH benchmark) and `WT` (dose per kg) available; reference interval in `bench_uln()` matches your outcomes
+
+## 9. Inputs for the optional analyses
+
+Only needed if you use the corresponding script (see `extensions/README.md`).
+
+| Analysis | Extra input | Format |
+|---|---|---|
+| Calibration curves, decision curve analysis, event counts (pipeline chunks `calibration-dca`, `event-counts`) | none | Use the fitted models; nothing beyond the files above |
+| `extensions/table1_smd.R` | none | Reads `ds.full.csv` (variables in the script's `spec` block) |
+| `extensions/prior_tsh_benchmark.R` | `ALL_TSH`, a table of every TSH draw | `patientid` (same identifier as in `ds.full.csv`), `index_date` (date of that TSH), `TSH_value`. The index TSH itself should be included; it is excluded automatically. `ds.full.csv` additionally needs `TSH_age`. |
+| `extensions/alt_feature_rerun.R` (LT4 dose per kg example) | a weight column | `WT` in `ds.full.csv` (present in the comprehensive dataset only) |
+
+**Reference interval.** The previous-TSH benchmark classifies a previous TSH as abnormal with `bench_uln()` and `BENCH_LLN`. The defaults are the manuscript's age-adjusted upper limit (4.5 mIU/L up to age 50, then +0.5 per decade to 7.0 at 90 or older) and a lower limit of 0.4 mIU/L. These must match how *your* outcome columns were defined.
+
+**Adding columns.** Do not add auxiliary columns to `ds.full.csv` / `ds.reduced.csv` for these analyses: every column that is not excluded becomes a model feature.
